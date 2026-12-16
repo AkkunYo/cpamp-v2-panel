@@ -36,28 +36,25 @@ def asset(release, name):
     return matches[0]
 
 
-def download(release, name, max_size):
+def verify_asset(release, directory, name, max_size):
     entry = asset(release, name)
-    if not 0 < entry["size"] <= max_size:
+    path = directory / name
+    if not 0 < entry["size"] == path.stat().st_size <= max_size:
         raise ValueError(f"Unexpected size for {name}")
-    data = subprocess.check_output([
-        "gh", "api", "-H", "Accept: application/octet-stream",
-        f"repos/{UPSTREAM}/releases/assets/{int(entry['id'])}",
-    ])
-    if (len(data) != entry["size"] or
-            "sha256:" + hashlib.sha256(data).hexdigest() != entry["digest"]):
-        raise ValueError(f"GitHub size or digest mismatch for {name}")
-    return data
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if "sha256:" + digest != entry["digest"]:
+        raise ValueError(f"GitHub digest mismatch for {name}")
+    return digest
 
 
-def verify(release):
-    checksums = download(release, "checksums.txt", 1024 * 1024).decode()
-    panel = download(release, PANEL, 50 * 1024 * 1024)
-    digest = hashlib.sha256(panel).hexdigest()
+def verify(release, directory):
+    verify_asset(release, directory, "checksums.txt", 1024 * 1024)
+    checksums = (directory / "checksums.txt").read_text(encoding="utf-8")
+    digest = verify_asset(release, directory, PANEL, 50 * 1024 * 1024)
     expected = re.findall(r"^([0-9a-f]{64})[ \t]+\*?management\.html\r?$", checksums, re.M)
     if expected != [digest]:
         raise ValueError("Upstream checksums.txt does not uniquely verify management.html")
-    return panel, digest
+    return digest
 
 
 def needs_release(source, current):
@@ -82,11 +79,19 @@ def main():
     if args.publish and not needs_release(source, newest(MIRROR)):
         print(f"{tag} already mirrored with matching digest")
         return
-    panel, digest = verify(source)
-    print(f"Verified {tag}  {len(panel)} bytes  SHA-256 {digest}", flush=True)
-    if not args.publish:
-        return
+    with tempfile.TemporaryDirectory() as directory:
+        subprocess.run([
+            "gh", "release", "download", tag, "--repo", UPSTREAM, "--dir", directory,
+            "--pattern", PANEL, "--pattern", "checksums.txt",
+        ], check=True)
+        digest = verify(source, Path(directory))
+        print(f"Verified {tag}  SHA-256 {digest}", flush=True)
+        if args.publish:
+            publish(source, Path(directory) / PANEL, digest)
 
+
+def publish(source, path, digest):
+    tag = source["tag_name"]
     channel = "Beta 预发布版" if source["prerelease"] or "-beta." in tag else "正式版"
     notes = (
         f"原样镜像 [CPAMP {tag}](https://github.com/{UPSTREAM}/releases/tag/{tag})"
@@ -95,13 +100,10 @@ def main():
         f"`management.html` SHA-256\n\n`{digest}`\n\n"
         f"[上游 MIT 许可证](https://github.com/{UPSTREAM}/blob/{tag}/LICENSE)"
     )
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / PANEL
-        path.write_bytes(panel)
-        subprocess.run([
-            "gh", "release", "create", tag, str(path), "--repo", MIRROR,
-            "--latest", "--title", f"CPAMP Panel Lite {tag} · {channel}", "--notes", notes,
-        ], check=True)
+    subprocess.run([
+        "gh", "release", "create", tag, str(path), "--repo", MIRROR,
+        "--latest", "--title", f"CPAMP Panel Lite {tag} · {channel}", "--notes", notes,
+    ], check=True)
 
 
 if __name__ == "__main__":
